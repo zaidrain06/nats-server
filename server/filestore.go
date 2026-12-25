@@ -2947,15 +2947,22 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 		return nil
 	}
 
-	for _, mb := range fs.blks {
+	var keptBlks []*msgBlock
+	var stopAfterBlock bool
+	for i, mb := range fs.blks {
 		mb.mu.Lock()
 		if minAge < mb.first.ts {
 			nts = mb.first.ts
 			mb.mu.Unlock()
+			if deleted > 0 {
+				keptBlks = append(keptBlks, fs.blks[i:]...)
+			}
 			break
 		}
 		// Can we remove whole block here?
-		if mb.last.ts <= minAge {
+		// Blocks that may hold per-message TTL headers (e.g. Nats-TTL: never) must be scanned
+		// rather than removed wholesale so never-expiring messages survive recovery.
+		if mb.last.ts <= minAge && !fs.cfg.AllowMsgTTL && mb.ttls == 0 {
 			purged += mb.msgs
 			bytes += mb.bytes
 			err := deleteEmptyBlock(mb)
@@ -2975,6 +2982,7 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 
 		var smv StoreMsg
 		var needNextFirst bool
+		var pinnedFirst bool
 
 		// Walk messages and remove if expired.
 		fseq, lseq := atomic.LoadUint64(&mb.first.seq), atomic.LoadUint64(&mb.last.seq)
@@ -2982,19 +2990,23 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 			sm, err := mb.cacheLookupNoCopy(seq, &smv)
 			// Process interior deleted msgs.
 			if err == errDeletedMsg {
-				// Update dmap.
-				if mb.dmap.Exists(seq) {
-					mb.dmap.Delete(seq)
+				if !pinnedFirst {
+					// Update dmap.
+					if mb.dmap.Exists(seq) {
+						mb.dmap.Delete(seq)
+					}
+					// Keep this updated just in case since we are removing dmap entries.
+					atomic.StoreUint64(&mb.first.seq, seq)
+					needNextFirst = true
 				}
-				// Keep this updated just in case since we are removing dmap entries.
-				atomic.StoreUint64(&mb.first.seq, seq)
-				needNextFirst = true
 				continue
 			}
 			// Break on other errors.
 			if err != nil || sm == nil {
-				atomic.StoreUint64(&mb.first.seq, seq)
-				needNextFirst = true
+				if !pinnedFirst {
+					atomic.StoreUint64(&mb.first.seq, seq)
+					needNextFirst = true
+				}
 				break
 			}
 
@@ -3002,17 +3014,38 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 
 			// Check for done.
 			if minAge < sm.ts {
-				atomic.StoreUint64(&mb.first.seq, sm.seq)
-				mb.first.ts = sm.ts
-				needNextFirst = false
+				if !pinnedFirst {
+					atomic.StoreUint64(&mb.first.seq, sm.seq)
+					mb.first.ts = sm.ts
+					needNextFirst = false
+				}
 				nts = sm.ts
+				stopAfterBlock = true
 				break
+			}
+
+			// Messages with negative TTL (Nats-TTL: never) must not expire via MaxAge.
+			if len(sm.hdr) > 0 {
+				if ttl, terr := getMessageTTL(sm.hdr); terr == nil && ttl < 0 {
+					if !pinnedFirst {
+						atomic.StoreUint64(&mb.first.seq, sm.seq)
+						mb.first.ts = sm.ts
+						needNextFirst = false
+						pinnedFirst = true
+					}
+					continue
+				}
 			}
 
 			// Delete the message here.
 			if mb.msgs > 0 {
-				atomic.StoreUint64(&mb.first.seq, seq)
-				needNextFirst = true
+				if !pinnedFirst {
+					atomic.StoreUint64(&mb.first.seq, seq)
+					needNextFirst = true
+				} else {
+					mb.dmap.Insert(seq)
+					mb.noCompact = false
+				}
 				sz := fileStoreMsgSize(sm.subj, sm.hdr, sm.msg)
 				if sz > mb.bytes {
 					sz = mb.bytes
@@ -3032,20 +3065,30 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 			fs.removePerSubject(sm.subj, 1)
 		}
 		// Make sure we have a proper next first sequence.
-		if needNextFirst {
+		if !pinnedFirst && needNextFirst {
 			mb.selectNextFirst()
 		}
 		// Check if empty after processing, could happen if tail of messages are all deleted.
 		var err error
+		var blockRemoved bool
 		if mb.msgs == 0 {
 			err = deleteEmptyBlock(mb)
+			blockRemoved = true
 		}
 		mb.finishedWithCache()
 		mb.mu.Unlock()
 		if err != nil {
 			return err
 		}
-		break
+		if !blockRemoved {
+			keptBlks = append(keptBlks, mb)
+		}
+		if stopAfterBlock {
+			if deleted > 0 && i+1 < len(fs.blks) {
+				keptBlks = append(keptBlks, fs.blks[i+1:]...)
+			}
+			break
+		}
 	}
 
 	if nts > 0 {
@@ -3054,14 +3097,19 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 	}
 
 	if deleted > 0 {
-		// Update block map.
+		// Rebuild block map and slice from surviving blocks.
 		if fs.bim != nil {
-			for _, mb := range fs.blks[:deleted] {
-				delete(fs.bim, mb.index)
+			keptSet := make(map[uint32]struct{}, len(keptBlks))
+			for _, mb := range keptBlks {
+				keptSet[mb.index] = struct{}{}
+			}
+			for idx := range fs.bim {
+				if _, ok := keptSet[idx]; !ok {
+					delete(fs.bim, idx)
+				}
 			}
 		}
-		// Update blks slice.
-		fs.blks = copyMsgBlocks(fs.blks[deleted:])
+		fs.blks = copyMsgBlocks(keptBlks)
 		if lb := len(fs.blks); lb == 0 {
 			fs.lmb = nil
 		} else {
@@ -3084,19 +3132,24 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 		return err
 	}
 
-	// Check if we have no messages and blocks left.
-
-	if fs.lmb == nil && last.seq != 0 {
-		if lmb, err := fs.newMsgBlockForWrite(); err != nil || lmb == nil {
-			if err == nil {
-				err = errors.New("lmb missing")
+	// Check if we removed the last block (either emptying the stream or leaving only earlier blocks
+	// behind, e.g. containing Nats-TTL: never messages) so a tombstone preserves LastSeq on disk.
+	if last.seq != 0 {
+		noBlksLeft := fs.lmb == nil
+		if noBlksLeft || atomic.LoadUint64(&fs.lmb.last.seq) < last.seq {
+			if lmb, err := fs.newMsgBlockForWrite(); err != nil || lmb == nil {
+				if err == nil {
+					err = errors.New("lmb missing")
+				}
+				return err
+			} else if err = fs.writeTombstone(last.seq, last.ts); err != nil {
+				return err
 			}
-			return err
-		} else if err = fs.writeTombstone(last.seq, last.ts); err != nil {
-			return err
+			if noBlksLeft {
+				// Clear any global subject state.
+				fs.psim, fs.tsl = fs.psim.Empty(), 0
+			}
 		}
-		// Clear any global subject state.
-		fs.psim, fs.tsl = fs.psim.Empty(), 0
 	}
 
 	// If we purged anything, make sure we kick flush state loop.

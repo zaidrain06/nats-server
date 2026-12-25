@@ -20300,3 +20300,88 @@ func TestFileStoreLoadLastSeqKVCreateRejectsUnreadableBlock(t *testing.T) {
 	require_True(t, err != nil)
 	require_True(t, s.JetStreamEnabled())
 }
+
+func TestFileStoreExpireMsgsOnRecoverNeverTTL(t *testing.T) {
+	s := RunBasicJetStreamServer(t)
+	defer s.Shutdown()
+
+	dir := t.TempDir()
+	cfg := StreamConfig{
+		Name:        "TEST_NEVER_RECOVER",
+		Subjects:    []string{"item.>"},
+		Storage:     FileStorage,
+		AllowMsgTTL: true,
+		MaxAge:      250 * time.Millisecond,
+	}
+
+	// Small BlockSize forces multiple message blocks so both whole-block and interior recovery paths run.
+	fs, err := newFileStore(FileStoreConfig{StoreDir: dir, BlockSize: 256, srv: s}, cfg)
+	require_NoError(t, err)
+
+	neverHdr := genHeader(nil, JSMessageTTL, "never")
+	_, _, err = fs.StoreMsg("item.pinned1", neverHdr, []byte("permanent-1-padding-to-roll-block"), -1)
+	require_NoError(t, err)
+
+	for i := 0; i < 6; i++ {
+		_, _, err = fs.StoreMsg("item.ephemeral", nil, []byte("ephemeral-payload-padding-1234567890"), 0)
+		require_NoError(t, err)
+	}
+
+	_, _, err = fs.StoreMsg("item.pinned2", neverHdr, []byte("permanent-2-padding-to-roll-block"), -1)
+	require_NoError(t, err)
+
+	for i := 0; i < 4; i++ {
+		_, _, err = fs.StoreMsg("item.ephemeral", nil, []byte("ephemeral-tail-padding-1234567890"), 0)
+		require_NoError(t, err)
+	}
+
+	require_True(t, fs.numMsgBlocks() > 1)
+	require_NoError(t, fs.Stop())
+
+	// Wait past MaxAge so expireMsgsOnRecover runs against expired blocks containing Nats-TTL: never.
+	time.Sleep(450 * time.Millisecond)
+
+	fs, err = newFileStore(FileStoreConfig{StoreDir: dir, BlockSize: 256, srv: s}, cfg)
+	require_NoError(t, err)
+
+	var ss StreamState
+	fs.FastState(&ss)
+	require_Equal(t, ss.Msgs, 2)
+	require_Equal(t, ss.FirstSeq, 1)
+	require_Equal(t, ss.LastSeq, 12)
+
+	var smv StoreMsg
+	sm1, err := fs.LoadMsg(1, &smv)
+	require_NoError(t, err)
+	require_Equal(t, string(sm1.msg), "permanent-1-padding-to-roll-block")
+	require_Equal(t, bytesToString(getHeader(JSMessageTTL, sm1.hdr)), "never")
+
+	_, err = fs.LoadMsg(2, &smv)
+	require_Error(t, err, ErrStoreMsgNotFound, errDeletedMsg)
+
+	sm8, err := fs.LoadMsg(8, &smv)
+	require_NoError(t, err)
+	require_Equal(t, string(sm8.msg), "permanent-2-padding-to-roll-block")
+	require_Equal(t, bytesToString(getHeader(JSMessageTTL, sm8.hdr)), "never")
+
+	// Restart both with persisted stream state and without stream state file to verify tombstone & rebuild consistency.
+	require_NoError(t, fs.Stop())
+
+	fs, err = newFileStore(FileStoreConfig{StoreDir: dir, BlockSize: 256, srv: s}, cfg)
+	require_NoError(t, err)
+	fs.FastState(&ss)
+	require_Equal(t, ss.Msgs, 2)
+	require_Equal(t, ss.FirstSeq, 1)
+	require_Equal(t, ss.LastSeq, 12)
+	require_NoError(t, fs.Stop())
+
+	require_NoError(t, os.RemoveAll(filepath.Join(dir, msgDir, streamStreamStateFile)))
+	fs, err = newFileStore(FileStoreConfig{StoreDir: dir, BlockSize: 256, srv: s}, cfg)
+	require_NoError(t, err)
+	defer fs.Stop()
+
+	fs.FastState(&ss)
+	require_Equal(t, ss.Msgs, 2)
+	require_Equal(t, ss.FirstSeq, 1)
+	require_Equal(t, ss.LastSeq, 12)
+}
